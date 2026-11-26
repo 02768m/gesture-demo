@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Жесты и речь: демо</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:600px;padding:12px;font-family:system-ui,sans-serif;background:#111827;color:#f9fafb}
+video{width:100%;max-height:45vh;border-radius:12px;background:#000;transform:scaleX(-1)}
+button,input,select{font-size:16px;padding:10px;border-radius:8px;border:0}
+button{background:#2563eb;color:#fff}
+button:disabled{opacity:.4}
+.row{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap}
+.row input{flex:1;min-width:0}
+#chat{height:260px;overflow-y:auto;background:#1f2937;border-radius:12px;padding:8px}
+.msg{padding:8px 12px;border-radius:10px;margin:6px 0;font-size:20px;max-width:85%}
+.sign{background:#065f46}
+.voice{background:#1e40af;margin-left:auto}
+#status,#live{color:#9ca3af;min-height:22px}
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted></video>
+<div id="status">Нажмите «Включить камеру»</div>
+<div class="row">
+  <button id="camBtn">Включить камеру</button>
+  <button id="micBtn">Включить микрофон</button>
+  <select id="lang"><option value="ru-RU">Русский</option><option value="ky-KG">Кыргызча (проверить)</option></select>
+</div>
+<div id="chat"></div>
+<div id="live"></div>
+<div class="row">
+  <input id="text" placeholder="Написать сообщение">
+  <button id="sendBtn">Отправить</button>
+</div>
+<h3>Обучение жестов (одна рука)</h3>
+<div class="row">
+  <input id="word" placeholder="Слово, например: Привет">
+  <button id="recBtn" disabled>Записать жест</button>
+</div>
+<div id="list"></div>
+<div class="row">
+  <button id="clearBtn">Удалить все жесты</button>
+  <label><input type="checkbox" id="speak"> Озвучивать жесты</label>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const VERSION = '0.10.14';
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const LIMIT = 1.2, NEED = 12, SAMPLES = 40;
+
+let samples = [];
+try { samples = JSON.parse(localStorage.getItem('gestures')) || []; } catch {}
+const save = () => { try { localStorage.setItem('gestures', JSON.stringify(samples)); } catch {} };
+
+let hands, recording = null, last = null, count = 0, sent = null, lastTime = -1;
+let micOn = false, recog = null, speaking = false;
+
+function addMessage(text, type) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + type;
+  d.textContent = (type === 'sign' ? '🤟 ' : '🗣 ') + text;
+  $('chat').append(d);
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+
+function showList() {
+  const words = [...new Set(samples.map(s => s.word))];
+  $('list').textContent = words.length ? 'Жесты: ' + words.join(', ') : 'Жестов пока нет';
+}
+
+// Координаты относительно запястья и размера ладони
+function features(p) {
+  const w = p[0];
+  const size = Math.hypot(p[9].x - w.x, p[9].y - w.y, p[9].z - w.z) || 1;
+  return p.flatMap(q => [(q.x - w.x) / size, (q.y - w.y) / size, (q.z - w.z) / size]);
+}
+
+// Ближайшие соседи (kNN)
+function classify(f) {
+  const near = samples
+    .map(s => ({ word: s.word, d: Math.hypot(...s.f.map((v, i) => v - f[i])) }))
+    .sort((a, b) => a.d - b.d).slice(0, 5)
+    .filter(n => n.d < LIMIT);
+  if (near.length < 3) return null;
+  const votes = {};
+  near.forEach(n => votes[n.word] = (votes[n.word] || 0) + 1);
+  const [word, n] = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
+  return n >= 3 ? word : null;
+}
+
+function say(text) {
+  if (!$('speak').checked || !window.speechSynthesis) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = $('lang').value;
+  speaking = true;
+  u.onend = u.onerror = () => setTimeout(() => speaking = false, 700);
+  speechSynthesis.speak(u);
+}
+
+function loop() {
+  const v = $('video');
+  if (v.readyState >= 2 && v.currentTime !== lastTime) {
+    lastTime = v.currentTime;
+    const point = hands.detectForVideo(v, performance.now()).landmarks[0];
+    if (!point) {
+      last = sent = null; count = 0;
+      if (!recording) $('status').textContent = 'Покажите руку';
+    } else if (recording) {
+      if (Date.now() >= recording.start) {
+        samples.push({ word: recording.word, f: features(point) });
+        recording.n++;
+        $('status').textContent = `Запись: ${recording.n}/${SAMPLES}`;
+        if (recording.n >= SAMPLES) {
+          sent = recording.word;
+          recording = null; save(); showList();
+          $('recBtn').disabled = false;
+          $('status').textContent = 'Записано. Уберите руку';
+        }
+      }
+    } else {
+      const word = classify(features(point));
+      count = word === last ? count + 1 : 1;
+      last = word;
+      $('status').textContent = word ? 'Вижу: ' + word : 'Жест не распознан';
+      if (word && count === NEED && word !== sent) {
+        sent = word; addMessage(word, 'sign'); say(word);
+      }
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+$('camBtn').onclick = async () => {
+  $('camBtn').disabled = true;
+  $('status').textContent = 'Загрузка...';
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+    $('video').srcObject = stream;
+    const { FilesetResolver, HandLandmarker } = await import(CDN + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(CDN + '/wasm');
+    hands = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL }, runningMode: 'VIDEO', numHands: 1
+    });
+    $('recBtn').disabled = false;
+    loop();
+  } catch (e) {
+    stream?.getTracks().forEach(t => t.stop());
+    $('camBtn').disabled = false;
+    $('status').textContent = 'Ошибка: ' + e.message;
+  }
+};
+
+$('recBtn').onclick = () => {
+  const word = $('word').value.trim();
+  if (!word) { $('status').textContent = 'Сначала введите слово'; return; }
+  recording = { word, n: 0, start: Date.now() + 3000 };
+  $('recBtn').disabled = true;
+  $('status').textContent = 'Приготовьте жест: 3 секунды';
+};
+
+$('clearBtn').onclick = () => {
+  if (confirm('Удалить все жесты?')) { samples = []; save(); showList(); }
+};
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+function stopMic(message) {
+  micOn = false;
+  recog?.stop();
+  $('micBtn').textContent = 'Включить микрофон';
+  $('live').textContent = message || '';
+}
+
+function startRecognition() {
+  const r = recog = new SR();
+  r.lang = $('lang').value;
+  r.continuous = true;
+  r.interimResults = true;
+  r.onresult = e => {
+    if (speaking) return;
+    let temp = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript.trim();
+      if (e.results[i].isFinal) addMessage(t, 'voice'); else temp += t + ' ';
+    }
+    $('live').textContent = temp;
+  };
+  r.onerror = e => {
+    if (!['no-speech', 'aborted'].includes(e.error)) stopMic('Ошибка микрофона: ' + e.error);
+  };
+  r.onend = () => { if (micOn && recog === r) setTimeout(() => { if (micOn && recog === r) startRecognition(); }, 300); };
+  r.start();
+}
+
+$('micBtn').onclick = () => {
+  if (!SR) { $('live').textContent = 'Этот браузер не поддерживает распознавание речи. Попробуйте Chrome.'; return; }
+  if (micOn) return stopMic();
+  micOn = true;
+  $('micBtn').textContent = 'Выключить микрофон';
+  startRecognition();
+};
+$('lang').onchange = () => { if (micOn) recog.abort(); };
+
+function sendText() {
+  const t = $('text').value.trim();
+  if (t) { addMessage(t, 'sign'); say(t); $('text').value = ''; }
+}
+$('sendBtn').onclick = sendText;
+$('text').onkeydown = e => { if (e.key === 'Enter') sendText(); };
+showList();
+</script>
+</body>
+</html>
